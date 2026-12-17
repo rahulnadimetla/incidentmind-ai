@@ -1,0 +1,8 @@
+2026-12-15T14:22:01Z ERROR [payment-service] HikariPool-1 - Connection is not available, request timed out after 30000ms.
+2026-12-15T14:22:01Z WARN  [payment-service] Active connections: 50/50, Idle: 0, Waiting threads: 142
+2026-12-15T14:22:02Z ERROR [payment-service] java.sql.SQLTransientConnectionException: HikariPool-1 - Database connection pool exhausted. Connection timeout occurred.
+	at com.zaxxer.hikari.pool.HikariPool.createTimeoutException(HikariPool.java:696)
+	at com.zaxxer.hikari.pool.HikariPool.getConnection(HikariPool.java:197)
+	at com.incidentmind.payments.LedgerRepository.recordSettlement(LedgerRepository.java:118)
+2026-12-15T14:22:04Z WARN  [payment-service] Slow query detected (>28s) holding transaction lock on table settlement_batches
+2026-12-15T14:22:05Z ERROR [checkout-gateway] Upstream 504 Gateway Timeout from payment-service /v2/charges

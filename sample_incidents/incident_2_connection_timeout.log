@@ -1,0 +1,5 @@
+2026-12-16T21:10:14Z ERROR [payment-service] Database connection timeout during payment processing (waited 30002ms).
+2026-12-16T21:10:14Z ERROR [payment-service] Failed to acquire DB connection from pool during POST /v2/payments/authorize
+2026-12-16T21:10:15Z WARN  [payment-service] Thread pool payment-exec-pool blocked on JDBC acquire; pending queue=96
+2026-12-16T21:10:16Z WARN  [db-proxy] Connection churn spike on primary-pg-01; long-running uncommitted transactions detected on settlement_batches
+2026-12-16T21:10:17Z ERROR [api-gateway] HTTP 503 Service Unavailable returned to merchant webhook

@@ -1,0 +1,37 @@
+[project]
+name = "incidentmind-backend"
+version = "0.1.0"
+description = "INCIDENTMIND FastAPI backend, Hindsight memory integration, and Band AI multi-agent system"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.6.0",
+    "python-multipart>=0.0.17",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "aiosqlite>=0.20.0",
+    "asyncpg>=0.30.0",
+    "httpx>=0.28.0",
+    "groq>=0.13.0",
+    "pydantic-ai-slim[groq]>=0.0.18",
+    "hindsight-client>=0.4.0",
+    "hindsight-api-slim>=0.4.0",
+    "pg0-embedded>=0.18.0",
+    "band-sdk[pydantic_ai]>=0.1.0",
+    "python-dotenv>=1.0.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+local-hindsight = [
+    "hindsight-api>=0.4.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

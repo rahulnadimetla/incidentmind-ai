@@ -1,0 +1,3 @@
+2026-12-16T18:05:44Z ERROR [auth-service] JWT signature verification burst failed: Redis key cache miss storm (latency 4800ms)
+2026-12-16T18:05:45Z WARN  [auth-service] Fallback JWKS endpoint rate limited (429 Too Many Requests)
+2026-12-16T18:05:46Z ERROR [order-service] 401 Unauthorized cascade on internal service-to-service token validation

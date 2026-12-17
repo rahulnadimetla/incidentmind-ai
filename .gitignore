@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+backend/.env
+frontend/.env
+
+# Local databases / runtime artifacts
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+.hindsight-data/
+.pg0/
+*.log
+!sample_incidents/*.log
+tmp/
+temp/
+*.tsbuildinfo
