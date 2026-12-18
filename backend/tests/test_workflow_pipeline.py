@@ -120,17 +120,26 @@ async def test_five_agent_workflow_critic_revision_and_persistence(client, monke
 
 @pytest.mark.asyncio
 async def test_prompt_compaction_and_rate_limit_retry(monkeypatch):
-    compact = wf_module._compact_logs("ERROR line1\n\n" + ("x" * 2000) + "\nERROR final_line", max_chars=200)
-    assert len(compact) <= 200
-    assert "ERROR line1" in compact and "ERROR final_line" in compact
+    wf_module.clear_quota_cooldowns()
+    noise = "\n".join(f"2026-12-18 INFO heartbeat line {i}" for i in range(60))
+    compact = wf_module._compact_logs(f"ERROR line1\n{noise}\nWARN slow_query\nERROR final_line", max_chars=220)
+    assert len(compact) <= 220
+    assert "ERROR line1" in compact and "ERROR final_line" in compact and "WARN slow_query" in compact
 
     mems = wf_module._compact_memories(
-        [{"memory_type": "experience", "occurred_at": "2026-12-17", "score": 0.91234, "text": "A" * 500, "metadata": {"x": 1}}] * 6,
-        max_items=4,
-        max_chars=300,
+        [
+            {"memory_type": "experience", "occurred_at": "2026-12-17", "score": 0.95, "text": "Duplicate text " + ("A" * 400), "metadata": {"x": 1}},
+            {"memory_type": "experience", "occurred_at": "2026-12-17", "score": 0.91, "text": "Duplicate text " + ("A" * 400)},
+            {"memory_type": "world", "occurred_at": "2026-12-17", "score": 0.85, "text": "Second unique memory"},
+            {"memory_type": "world", "occurred_at": "2026-12-17", "score": 0.80, "text": "Third unique memory"},
+            {"memory_type": "world", "occurred_at": "2026-12-17", "score": 0.70, "text": "Fourth should be trimmed"},
+        ],
+        max_items=3,
+        max_chars=260,
     )
-    assert len(mems) == 4
-    assert all(len(m["text"]) == 300 and "metadata" not in m for m in mems)
+    assert len(mems) == 3
+    assert len(mems[0]["text"]) == 260
+    assert all("metadata" not in m for m in mems)
 
     slept: list[float] = []
 
@@ -144,6 +153,7 @@ async def test_prompt_compaction_and_rate_limit_retry(monkeypatch):
             self.calls = 0
             self.fail_times = fail_times
             self.msg = msg
+            self.model = type("M", (), {"model_name": "openai/gpt-oss-20b"})()
 
         async def run(self, _prompt: str):
             self.calls += 1
@@ -156,22 +166,32 @@ async def test_prompt_compaction_and_rate_limit_retry(monkeypatch):
     assert slept == [4.0, 4.0]
 
     slept.clear()
+    wf_module.clear_quota_cooldowns()
     daily_agent = _FlakyRateLimitAgent(
         fail_times=5,
-        msg="Error code: 429 - Rate limit reached for model `openai/gpt-oss-120b` on tokens per day (TPD): Limit 200000, Used 200000. Please try again in 4h32m10s.",
+        msg="Error code: 429 - Rate limit reached for model `openai/gpt-oss-20b` on tokens per day (TPD): Limit 200000, Used 200000. Please try again in 4h32m10s.",
     )
     with pytest.raises(wf_module.GroqQuotaExhaustedError) as exc_info:
-        await wf_module._run_agent_with_rate_limit_retry(daily_agent, "hi", max_attempts=3)
+        await wf_module._run_agent_with_rate_limit_retry(daily_agent, "hi", max_attempts=2)
     assert daily_agent.calls == 1
     assert slept == []
     assert exc_info.value.is_daily_limit is True
     assert exc_info.value.retry_after_seconds == 16330
 
+    # Cooldown prevents retry storms across subsequent agents on the same exhausted model
+    second_agent = _FlakyRateLimitAgent(fail_times=0)
+    with pytest.raises(wf_module.GroqQuotaExhaustedError, match="cooldown active"):
+        await wf_module._run_agent_with_rate_limit_retry(second_agent, "hi", max_attempts=2)
+    assert second_agent.calls == 0
+    wf_module.clear_quota_cooldowns()
+
 
 @pytest.mark.asyncio
-async def test_all_agents_default_to_20b_and_api_returns_429_with_retry_after(client, monkeypatch):
+async def test_all_agents_default_to_20b_with_token_caps_and_authorized_fallback(client, monkeypatch):
+    from contextlib import contextmanager
     from app.agents.groq_agents import (
         build_analyst_agent,
+        build_authorized_fallback_model,
         build_commander_agent,
         build_critic_agent,
         build_reporter_agent,
@@ -181,9 +201,49 @@ async def test_all_agents_default_to_20b_and_api_returns_429_with_retry_after(cl
     get_settings.cache_clear()
     settings = get_settings()
     if settings.groq_api_key and not settings.groq_api_key.startswith("gsk_your_"):
-        for builder in (build_commander_agent, build_analyst_agent, build_critic_agent, build_reporter_agent):
+        expected_caps = {
+            build_commander_agent: 380,
+            build_analyst_agent: 900,
+            build_critic_agent: 450,
+            build_reporter_agent: 900,
+        }
+        for builder, cap in expected_caps.items():
             ag = builder()
             assert ag.model.model_name == "openai/gpt-oss-20b"
+            assert ag.model_settings["max_tokens"] == cap
+
+        # Default fallback is None, and 120b is never authorized as automatic fallback
+        monkeypatch.setattr(settings, "groq_fallback_model", "")
+        assert build_authorized_fallback_model("openai/gpt-oss-20b") is None
+        monkeypatch.setattr(settings, "groq_fallback_model", "openai/gpt-oss-120b")
+        assert build_authorized_fallback_model("openai/gpt-oss-20b") is None
+        monkeypatch.setattr(settings, "groq_fallback_model", "qwen/qwen3.8-27b")
+        fb = build_authorized_fallback_model("openai/gpt-oss-20b")
+        assert fb is not None and fb.model_name == "qwen/qwen3.8-27b"
+
+        class _OverrideAgent:
+            def __init__(self):
+                self.model = type("M", (), {"model_name": "openai/gpt-oss-20b"})()
+                self._active = "openai/gpt-oss-20b"
+
+            @contextmanager
+            def override(self, model):
+                prev = self._active
+                self._active = model.model_name
+                try:
+                    yield
+                finally:
+                    self._active = prev
+
+            async def run(self, _prompt: str):
+                if self._active == "openai/gpt-oss-20b":
+                    raise RuntimeError("HTTP 429 tokens per day (TPD) exhausted. Try again in 2h0m0s.")
+                return _DummyResult(f"recovered:{self._active}")
+
+        wf_module.clear_quota_cooldowns()
+        fb_res = await wf_module._run_agent_with_rate_limit_retry(_OverrideAgent(), "hi")
+        assert fb_res.output == "recovered:qwen/qwen3.8-27b"
+        wf_module.clear_quota_cooldowns()
 
     async def fake_workflow(_incident, *, mode: str, use_band: bool = False):
         raise wf_module.GroqQuotaExhaustedError(
@@ -211,3 +271,30 @@ async def test_all_agents_default_to_20b_and_api_returns_429_with_retry_after(cl
     assert inv_res.status_code == 429
     assert inv_res.headers.get("retry-after") == "3600"
     assert "TPD" in inv_res.json()["detail"]
+
+    # Ensure failed investigation was NOT persisted as completed
+    detail_res = await client.get(f"/api/v1/incidents/{inc_id}")
+    assert detail_res.json()["investigations"][0]["status"] == "failed"
+
+
+def test_band_worker_model_budget_and_concise_recall_tool(monkeypatch):
+    from types import SimpleNamespace
+    from app.agents import band_workers
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    if settings.groq_api_key and not settings.groq_api_key.startswith("gsk_your_"):
+        llm = band_workers._build_groq_llm()
+        assert llm.model_name == "openai/gpt-oss-20b"
+        assert llm.settings["max_tokens"] == 750
+
+    seen_limits: list[int] = []
+
+    async def fake_recall(_self, *, query: str, limit: int = 3):
+        seen_limits.append(limit)
+        return [SimpleNamespace(memory_type="experience", text="X" * 400)]
+
+    monkeypatch.setattr(band_workers.HindsightService, "recall_incidents", fake_recall)
+    out = band_workers._hindsight_recall_tool("pool exhausted")
+    assert seen_limits == [3]
+    assert len(out) <= len("[experience] ") + 260

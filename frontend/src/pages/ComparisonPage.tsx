@@ -131,14 +131,14 @@ export function ComparisonPage() {
       {error && (
         <Card
           className={`p-4 text-sm ${
-            /429|quota|tpd|rate.?limit/i.test(error)
+            /429|quota|tpd|rate.?limit|cooldown|unavailable/i.test(error)
               ? 'border-amber-500/50 bg-amber-500/10 text-amber-200'
               : 'border-rose-500/40 text-rose-300'
           }`}
         >
-          {/429|quota|tpd|rate.?limit/i.test(error) && (
+          {/429|quota|tpd|rate.?limit|cooldown|unavailable/i.test(error) && (
             <div className="font-semibold text-amber-100 mb-1">
-              Groq Model Quota / Rate Limit Reached — Comparison Stopped Without Fabricating Results
+              LLM Provider Unavailable / Quota Exhausted — Comparison Stopped Without Fabricating Results
             </div>
           )}
           <div>{error}</div>

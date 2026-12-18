@@ -145,16 +145,16 @@ export function InvestigationWorkspacePage() {
       {error && (
         <Card
           className={`p-4 text-sm flex items-start gap-2.5 ${
-            /429|quota|tpd|rate.?limit/i.test(error)
+            /429|quota|tpd|rate.?limit|cooldown|unavailable/i.test(error)
               ? 'border-amber-500/50 bg-amber-500/10 text-amber-200'
               : 'border-rose-500/40 bg-rose-500/10 text-rose-200'
           }`}
         >
           <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
           <div>
-            {/429|quota|tpd|rate.?limit/i.test(error) && (
+            {/429|quota|tpd|rate.?limit|cooldown|unavailable/i.test(error) && (
               <div className="font-semibold text-amber-100 mb-0.5">
-                Groq Model Quota / Rate Limit Reached — Investigation Stopped Without Fabricating Results
+                LLM Provider Unavailable / Quota Exhausted — Investigation Stopped Without Fabricating Results
               </div>
             )}
             <span>{error}</span>

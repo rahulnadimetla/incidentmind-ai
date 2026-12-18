@@ -1,11 +1,24 @@
 import asyncio
 from datetime import datetime, timezone
+import hashlib
+import time
 from typing import Any
 
 import httpx
 
 from app.core.config import get_settings
 from app.schemas.schemas import RecalledMemoryItem
+
+
+_RECALL_CACHE_TTL_SECONDS = 30.0
+_RECALL_CACHE: dict[tuple[str, str, int], tuple[float, list[RecalledMemoryItem]]] = {}
+_RETAINED_FINGERPRINTS: set[str] = set()
+
+
+def clear_hindsight_caches() -> None:
+    """Clear process-local Hindsight deduplication and recall caches (used in tests)."""
+    _RECALL_CACHE.clear()
+    _RETAINED_FINGERPRINTS.clear()
 
 
 class HindsightUnavailableError(RuntimeError):
@@ -78,15 +91,22 @@ class HindsightService:
         bank_id: str | None = None,
     ) -> dict[str, Any]:
         target_bank = bank_id or self.settings.hindsight_bank_id
+        norm_cause = " ".join((actual_root_cause or "").lower().split())
+        norm_steps = " ".join((actual_resolution_steps or "").lower().split())
+        fp_src = f"{target_bank}|{incident_code.strip().lower()}|{norm_cause}|{norm_steps}"
+        fingerprint = hashlib.sha256(fp_src.encode("utf-8")).hexdigest()
+
+        if fingerprint in _RETAINED_FINGERPRINTS:
+            return {"retained": True, "deduplicated": True, "bank_id": target_bank, "raw": "skipped_duplicate"}
+
         timestamp_iso = datetime.now(timezone.utc).isoformat()
         content = (
-            f"Verified Incident Resolution [{incident_code}] - {title}\n"
+            f"Verified Incident [{incident_code}] {title[:140]}\n"
             f"Service: {service_name} | Category: {category} | Severity: {severity}\n"
-            f"Error Signature: {error_signature}\n"
-            f"Verified Root Cause: {actual_root_cause}\n"
-            f"Verified Resolution Steps: {actual_resolution_steps}\n"
-            f"Outcome Notes: {outcome_notes or 'Resolved and verified by engineer.'}\n"
-            f"Verified By: {engineer_name} at {timestamp_iso}"
+            f"Error: {(error_signature or '')[:220]}\n"
+            f"Verified Root Cause: {actual_root_cause.strip()[:450]}\n"
+            f"Verified Resolution: {actual_resolution_steps.strip()[:500]}\n"
+            f"Outcome: {(outcome_notes.strip() or 'Verified by engineer.')[:250]}"
         )
         metadata = {
             "incident_id": incident_id,
@@ -96,6 +116,7 @@ class HindsightService:
             "severity": severity,
             "verified": "true",
             "engineer": engineer_name,
+            "fingerprint": fingerprint[:16],
         }
         tags = [
             f"service:{service_name.lower().replace(' ', '-')}",
@@ -103,6 +124,7 @@ class HindsightService:
             f"severity:{severity.lower()}",
             "verified_resolution",
         ]
+        document_id = f"{incident_code.lower()}-{fingerprint[:12]}"
 
         def _sync_retain():
             client = self._create_client()
@@ -112,6 +134,7 @@ class HindsightService:
                     content=content,
                     context="verified_incident_resolution",
                     timestamp=timestamp_iso,
+                    document_id=document_id,
                     tags=tags,
                     metadata=metadata,
                 )
@@ -120,7 +143,10 @@ class HindsightService:
 
         try:
             result = await asyncio.to_thread(_sync_retain)
-            return {"retained": True, "bank_id": target_bank, "raw": str(result)}
+            _RETAINED_FINGERPRINTS.add(fingerprint)
+            for key in [k for k in _RECALL_CACHE if k[0] == target_bank]:
+                _RECALL_CACHE.pop(key, None)
+            return {"retained": True, "deduplicated": False, "bank_id": target_bank, "raw": str(result)}
         except Exception as exc:
             raise HindsightUnavailableError(f"Hindsight retain failed: {exc}") from exc
 
@@ -129,14 +155,27 @@ class HindsightService:
         *,
         query: str,
         bank_id: str | None = None,
-        limit: int = 4,
+        limit: int = 3,
     ) -> list[RecalledMemoryItem]:
         target_bank = bank_id or self.settings.hindsight_bank_id
+        norm_query = " ".join((query or "").split())[:260]
+        cache_key = (target_bank, norm_query.lower(), limit)
+        cached = _RECALL_CACHE.get(cache_key)
+        if cached is not None:
+            ts, cached_items = cached
+            if (time.monotonic() - ts) < _RECALL_CACHE_TTL_SECONDS:
+                return [item.model_copy(deep=True) for item in cached_items]
 
         def _sync_recall():
             client = self._create_client()
             try:
-                return client.recall(bank_id=target_bank, query=query)
+                return client.recall(
+                    bank_id=target_bank,
+                    query=norm_query,
+                    types=["world", "experience", "observation"],
+                    max_tokens=900,
+                    budget="mid",
+                )
             finally:
                 client.close()
 
@@ -152,31 +191,38 @@ class HindsightService:
             raw_results = response
 
         items: list[RecalledMemoryItem] = []
-        for item in (raw_results or [])[:limit]:
+        seen_texts: set[str] = set()
+        for item in raw_results or []:
             if isinstance(item, dict):
-                items.append(
-                    RecalledMemoryItem(
-                        memory_id=item.get("id") or item.get("memory_id"),
-                        memory_type=str(item.get("type") or item.get("memory_type") or "experience"),
-                        text=str(item.get("text") or item.get("content") or ""),
-                        context=item.get("context"),
-                        occurred_at=str(item.get("occurred_at") or item.get("timestamp") or "") or None,
-                        score=item.get("score"),
-                        metadata=item.get("metadata") or {},
-                    )
+                candidate = RecalledMemoryItem(
+                    memory_id=item.get("id") or item.get("memory_id"),
+                    memory_type=str(item.get("type") or item.get("memory_type") or "experience"),
+                    text=str(item.get("text") or item.get("content") or ""),
+                    context=item.get("context"),
+                    occurred_at=str(item.get("occurred_at") or item.get("timestamp") or "") or None,
+                    score=item.get("score"),
+                    metadata=item.get("metadata") or {},
                 )
             else:
-                items.append(
-                    RecalledMemoryItem(
-                        memory_id=getattr(item, "id", None),
-                        memory_type=str(getattr(item, "type", "experience")),
-                        text=str(getattr(item, "text", getattr(item, "content", str(item)))),
-                        context=getattr(item, "context", None),
-                        occurred_at=str(getattr(item, "occurred_at", "") or "") or None,
-                        score=getattr(item, "score", None),
-                        metadata=getattr(item, "metadata", None) or {},
-                    )
+                candidate = RecalledMemoryItem(
+                    memory_id=getattr(item, "id", None),
+                    memory_type=str(getattr(item, "type", "experience")),
+                    text=str(getattr(item, "text", getattr(item, "content", str(item)))),
+                    context=getattr(item, "context", None),
+                    occurred_at=str(getattr(item, "occurred_at", "") or "") or None,
+                    score=getattr(item, "score", None),
+                    metadata=getattr(item, "metadata", None) or {},
                 )
+            dedup_key = " ".join(candidate.text.lower().split())[:180]
+            if dedup_key and dedup_key in seen_texts:
+                continue
+            if dedup_key:
+                seen_texts.add(dedup_key)
+            items.append(candidate)
+            if len(items) >= limit:
+                break
+
+        _RECALL_CACHE[cache_key] = (time.monotonic(), [item.model_copy(deep=True) for item in items])
         return items
 
     async def reflect_on_incidents(
@@ -189,18 +235,17 @@ class HindsightService:
 
         def _sync_reflect():
             import re
-            import time
 
             last_exc: Exception | None = None
-            for attempt in range(3):
+            for attempt in range(2):
                 client = self._create_client()
                 try:
                     return client.reflect(
                         bank_id=target_bank,
-                        query=query[:400],
-                        budget="low",
-                        max_tokens=800,
-                        fact_types=["world", "experience"],
+                        query=query[:300],
+                        budget="mid",
+                        max_tokens=600,
+                        fact_types=["world", "experience", "observation"],
                     )
                 except Exception as exc:
                     last_exc = exc
@@ -208,7 +253,7 @@ class HindsightService:
                     low = msg.lower()
                     if "tokens per day" in low or "(tpd)" in low:
                         raise
-                    if ("429" in msg or "rate_limit_exceeded" in msg) and attempt < 2:
+                    if ("429" in msg or "rate_limit_exceeded" in msg) and attempt == 0:
                         m = re.search(r"try again in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*([0-9]+(?:\.[0-9]+)?)s", msg, flags=re.IGNORECASE)
                         if m:
                             total_s = int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + float(m.group(3) or 0.0)
@@ -216,7 +261,7 @@ class HindsightService:
                                 raise
                             wait_s = min(45.0, total_s + 1.5)
                         else:
-                            wait_s = 12.0 * (attempt + 1)
+                            wait_s = 10.0
                         time.sleep(wait_s)
                         continue
                     raise
@@ -233,11 +278,12 @@ class HindsightService:
         if isinstance(response, str):
             return response
         for attr in ("text", "answer", "response", "content"):
-            val = getattr(response, attr, None)
-            if val:
-                return str(val)
+            if hasattr(response, attr):
+                val = getattr(response, attr)
+                if val is not None:
+                    return str(val)
         if isinstance(response, dict):
             for key in ("text", "answer", "response", "content"):
-                if response.get(key):
+                if key in response and response[key] is not None:
                     return str(response[key])
         return str(response)

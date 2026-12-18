@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     groq_api_key: str = ""
     groq_model: str = "openai/gpt-oss-20b"
     groq_fast_model: str = "openai/gpt-oss-20b"
+    groq_fallback_model: str = ""
 
     hindsight_base_url: str = "http://localhost:8888"
     hindsight_api_key: str = ""

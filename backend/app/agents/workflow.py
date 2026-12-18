@@ -5,10 +5,12 @@ from dataclasses import dataclass, field
 import json
 import math
 import re
+import time
 from typing import Any
 
 from app.agents.groq_agents import (
     build_analyst_agent,
+    build_authorized_fallback_model,
     build_commander_agent,
     build_critic_agent,
     build_reporter_agent,
@@ -38,10 +40,22 @@ class AgentStepRecord:
     band_message_id: str | None = None
 
 
-def _compact_logs(raw_logs: str, max_chars: int = 1600) -> str:
-    cleaned = "\n".join(line.rstrip() for line in (raw_logs or "").splitlines() if line.strip())
+_SIGNAL_LOG_RE = re.compile(r"(error|warn|fatal|exception|timeout|exhausted|failed|refused|50[0-9]|429|401)", re.I)
+
+
+def _compact_logs(raw_logs: str, max_chars: int = 950) -> str:
+    lines = [line.rstrip() for line in (raw_logs or "").splitlines() if line.strip()]
+    cleaned = "\n".join(lines)
     if len(cleaned) <= max_chars:
         return cleaned
+    high_signal = [line for line in lines if _SIGNAL_LOG_RE.search(line)]
+    if high_signal:
+        prioritized = "\n".join(high_signal)
+        if len(prioritized) <= max_chars:
+            return prioritized
+        head = max_chars // 2 - 20
+        tail = max_chars - head - 28
+        return f"{prioritized[:head]}\n...[truncated logs]...\n{prioritized[-tail:]}"
     head = max_chars // 2 - 20
     tail = max_chars - head - 28
     return f"{cleaned[:head]}\n...[truncated logs]...\n{cleaned[-tail:]}"
@@ -50,18 +64,60 @@ def _compact_logs(raw_logs: str, max_chars: int = 1600) -> str:
 def _compact_memories(
     recalled_dicts: list[dict[str, Any]],
     *,
-    max_items: int = 4,
-    max_chars: int = 300,
+    max_items: int = 3,
+    max_chars: int = 260,
 ) -> list[dict[str, Any]]:
-    return [
-        {
-            "type": m.get("memory_type"),
-            "occurred_at": m.get("occurred_at"),
-            "score": round(float(m["score"]), 3) if isinstance(m.get("score"), (int, float)) else None,
-            "text": str(m.get("text") or "")[:max_chars],
-        }
-        for m in recalled_dicts[:max_items]
-    ]
+    deduped: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for m in recalled_dicts:
+        text = str(m.get("text") or "").strip()
+        key = " ".join(text.lower().split())[:160]
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        deduped.append(
+            {
+                "type": m.get("memory_type"),
+                "occurred_at": m.get("occurred_at"),
+                "score": round(float(m["score"]), 3) if isinstance(m.get("score"), (int, float)) else None,
+                "text": text[:max_chars],
+            }
+        )
+        if len(deduped) >= max_items:
+            break
+    return deduped
+
+
+_QUOTA_COOLDOWN_UNTIL: dict[str, tuple[float, bool, str]] = {}
+
+
+def clear_quota_cooldowns() -> None:
+    """Clear in-process quota cooldown tracking (used in tests)."""
+    _QUOTA_COOLDOWN_UNTIL.clear()
+
+
+def _agent_model_name(agent: Any) -> str:
+    return str(getattr(getattr(agent, "model", None), "model_name", "") or "unknown")
+
+
+def _active_cooldown(model_name: str) -> tuple[int, bool, str] | None:
+    entry = _QUOTA_COOLDOWN_UNTIL.get(model_name)
+    if entry is None:
+        return None
+    until_ts, is_daily, reason = entry
+    remaining = int(math.ceil(until_ts - time.monotonic()))
+    if remaining <= 0:
+        _QUOTA_COOLDOWN_UNTIL.pop(model_name, None)
+        return None
+    return remaining, is_daily, reason
+
+
+def _record_cooldown(model_name: str, retry_after: int | None, is_daily: bool, reason: str) -> None:
+    if model_name == "unknown":
+        return
+    duration = min(float(retry_after) if retry_after else (300.0 if is_daily else 30.0), 3600.0)
+    _QUOTA_COOLDOWN_UNTIL[model_name] = (time.monotonic() + max(1.0, duration), is_daily, reason)
 
 
 class GroqQuotaExhaustedError(RuntimeError):
@@ -126,7 +182,32 @@ def _is_daily_or_hard_quota(msg: str, retry_after: int | None) -> bool:
     return False
 
 
-async def _run_agent_with_rate_limit_retry(agent: Any, prompt: str, *, max_attempts: int = 3) -> Any:
+async def _try_authorized_fallback(agent: Any, prompt: str, failed_model: str) -> Any | None:
+    if not hasattr(agent, "override"):
+        return None
+    fallback_model = build_authorized_fallback_model(failed_model)
+    if fallback_model is None:
+        return None
+    if _active_cooldown(str(fallback_model.model_name)) is not None:
+        return None
+    with agent.override(model=fallback_model):
+        return await agent.run(prompt)
+
+
+async def _run_agent_with_rate_limit_retry(agent: Any, prompt: str, *, max_attempts: int = 2) -> Any:
+    model_name = _agent_model_name(agent)
+    cooldown = _active_cooldown(model_name)
+    if cooldown is not None:
+        remaining, is_daily, reason = cooldown
+        fb_res = await _try_authorized_fallback(agent, prompt, model_name)
+        if fb_res is not None:
+            return fb_res
+        raise GroqQuotaExhaustedError(
+            f"{reason} (cooldown active; retry after ~{remaining}s). No AI output was fabricated.",
+            retry_after_seconds=remaining,
+            is_daily_limit=is_daily,
+        )
+
     last_exc: Exception | None = None
     for attempt in range(max_attempts):
         try:
@@ -142,9 +223,16 @@ async def _run_agent_with_rate_limit_retry(agent: Any, prompt: str, *, max_attem
             # Fail fast on daily (TPD) quota exhaustion instead of hanging in retries.
             if is_daily:
                 wait_hint = f" Retry after ~{retry_after}s." if retry_after else ""
-                raise GroqQuotaExhaustedError(
+                err_msg = (
                     f"Groq daily token limit (TPD) exhausted.{wait_hint} "
-                    "Please wait for quota reset or update billing/model settings; no AI output was fabricated.",
+                    "Please wait for quota reset or update billing/model settings; no AI output was fabricated."
+                )
+                _record_cooldown(model_name, retry_after, True, "Groq daily token limit (TPD) exhausted")
+                fb_res = await _try_authorized_fallback(agent, prompt, model_name)
+                if fb_res is not None:
+                    return fb_res
+                raise GroqQuotaExhaustedError(
+                    err_msg,
                     retry_after_seconds=retry_after,
                     is_daily_limit=True,
                 ) from exc
@@ -158,6 +246,10 @@ async def _run_agent_with_rate_limit_retry(agent: Any, prompt: str, *, max_attem
                 ) from exc
 
             if attempt >= max_attempts - 1:
+                _record_cooldown(model_name, retry_after, False, "Groq rate limit reached (HTTP 429)")
+                fb_res = await _try_authorized_fallback(agent, prompt, model_name)
+                if fb_res is not None:
+                    return fb_res
                 wait_hint = f" Retry-After: {retry_after}s." if retry_after else ""
                 raise GroqQuotaExhaustedError(
                     f"Groq rate limit reached (HTTP 429) after {max_attempts} attempts.{wait_hint} "
@@ -267,17 +359,17 @@ async def run_five_agent_workflow(
         step_num += 1
 
     incident_header = (
-        f"Incident: {incident.incident_code} | {incident.title}\n"
+        f"Incident: {incident.incident_code} | {incident.title[:120]}\n"
         f"Service: {incident.service_name} ({incident.environment}) | {incident.category}/{incident.severity}\n"
-        f"Signature: {(incident.error_signature or '')[:220]}"
+        f"Sig: {(incident.error_signature or '')[:180]}"
     )
 
     # 1. Agent 1: Incident Commander
     commander = build_commander_agent()
     commander_prompt = (
-        f"Triage and prepare memory query:\n{incident_header}\n"
-        f"Description: {(incident.description or '')[:300]}\n"
-        f"Logs:\n{_compact_logs(incident.raw_logs, 1200)}"
+        f"Triage:\n{incident_header}\n"
+        f"Desc: {(incident.description or '')[:240]}\n"
+        f"Logs:\n{_compact_logs(incident.raw_logs, 950)}"
     )
     cmd_res = await _run_agent_with_rate_limit_retry(commander, commander_prompt)
     triage: CommanderTriage = cmd_res.output
@@ -298,15 +390,15 @@ async def run_five_agent_workflow(
         try:
             recalled_items = await hindsight.recall_incidents(
                 query=f"{incident.service_name} {triage.memory_search_query} {incident.error_signature}",
-                limit=4,
+                limit=3,
             )
             recalled_dicts = [m.model_dump() for m in recalled_items]
             if recalled_items:
                 try:
                     reflection_text = await hindsight.reflect_on_incidents(
                         query=(
-                            f"Given these past incidents for {incident.service_name} and error "
-                            f"'{incident.error_signature}', what recurring root causes and verified fixes apply?"
+                            f"Recurring root causes and verified fixes for {incident.service_name}: "
+                            f"{(incident.error_signature or incident.title)[:160]}"
                         )
                     )
                 except HindsightUnavailableError as exc:
@@ -365,23 +457,22 @@ async def run_five_agent_workflow(
 
     # 3. Agent 3: Root Cause Analyst
     analyst = build_analyst_agent()
-    concise_memories = _compact_memories(recalled_dicts, max_items=4, max_chars=300)
+    concise_memories = _compact_memories(recalled_dicts, max_items=3, max_chars=260)
     triage_compact = json.dumps(
         {
-            "suspected_domain": triage.suspected_domain,
-            "key_log_signals": triage.key_log_signals[:6],
-            "memory_search_query": triage.memory_search_query,
+            "domain": triage.suspected_domain,
+            "signals": triage.key_log_signals[:5],
         }
     )
     memory_block = (
-        f"Status={bundle.hindsight_status} | Recalled={bundle.recalled_count}\n"
-        f"Memories(<=4,<=300c)={json.dumps(concise_memories)}\n"
-        f"Reflection={(bundle.reflection_summary or '')[:400]}"
+        f"Hindsight={bundle.hindsight_status}({bundle.recalled_count})\n"
+        f"Memories={json.dumps(concise_memories)}\n"
+        f"Reflect={(bundle.reflection_summary or '')[:350]}"
     )
     analyst_res = await _run_agent_with_rate_limit_retry(
         analyst,
         f"{incident_header}\n"
-        f"Logs:\n{_compact_logs(incident.raw_logs, 1200)}\n"
+        f"Logs:\n{_compact_logs(incident.raw_logs, 850)}\n"
         f"Triage={triage_compact}\n"
         f"{memory_block}",
     )
@@ -397,14 +488,15 @@ async def run_five_agent_workflow(
 
     # 4. Agent 4: Critic & Verification Agent (with up to 1 revision loop)
     critic = build_critic_agent()
-    critic_memories = concise_memories[:3]
+    critic_memories = _compact_memories(recalled_dicts, max_items=3, max_chars=220)
+    draft_for_critic = json.dumps(draft.model_dump(exclude={"handoff_message_to_critic", "confidence_explanation"}))
     critic_res = await _run_agent_with_rate_limit_retry(
         critic,
-        f"Verify draft against logs and Hindsight records.\n"
+        f"Verify draft.\n"
         f"{incident_header}\n"
-        f"Logs:\n{_compact_logs(incident.raw_logs, 700)}\n"
+        f"Logs:\n{_compact_logs(incident.raw_logs, 550)}\n"
         f"Memories={json.dumps(critic_memories)}\n"
-        f"Draft={draft.model_dump_json()}",
+        f"Draft={draft_for_critic}",
     )
     verdict: CriticVerification = critic_res.output
     revised_by_analyst = False
@@ -418,13 +510,23 @@ async def run_five_agent_workflow(
             summary=f"Challenged draft: {verdict.verification_notes}",
             payload=verdict.model_dump(),
         )
+        critic_feedback_compact = json.dumps(
+            {
+                "challenges": verdict.challenges_raised[:4],
+                "unsupported": verdict.unsupported_claims_flagged[:4],
+                "notes": verdict.verification_notes[:250],
+            }
+        )
+        prev_draft_compact = json.dumps(
+            draft.model_dump(include={"primary_root_cause", "evidence", "confidence_score", "recommended_steps"})
+        )
         revised_res = await _run_agent_with_rate_limit_retry(
             analyst,
-            f"Revise draft addressing Critic challenges strictly from logs and Hindsight.\n"
+            f"Revise draft for Critic.\n"
             f"{incident_header}\n"
-            f"Logs:\n{_compact_logs(incident.raw_logs, 700)}\n"
-            f"Critic={verdict.model_dump_json()}\n"
-            f"PreviousDraft={json.dumps(draft.model_dump(exclude={'handoff_message_to_critic'}))}\n"
+            f"Logs:\n{_compact_logs(incident.raw_logs, 550)}\n"
+            f"Critic={critic_feedback_compact}\n"
+            f"PrevDraft={prev_draft_compact}\n"
             f"Memories={json.dumps(critic_memories)}",
         )
         draft = revised_res.output
@@ -450,13 +552,20 @@ async def run_five_agent_workflow(
     # 5. Agent 5: Resolution & Reporting Agent
     reporter = build_reporter_agent()
     draft_for_report = json.dumps(draft.model_dump(exclude={"recommended_steps", "handoff_message_to_critic"}))
+    critic_for_report = json.dumps(
+        {
+            "approved": verdict.approved_for_reporting,
+            "confidence": verdict.adjusted_confidence_score,
+            "notes": verdict.verification_notes[:240],
+        }
+    )
     report_res = await _run_agent_with_rate_limit_retry(
         reporter,
-        f"Produce concise final Markdown report.\n"
+        f"Concise Markdown report (<=180 words).\n"
         f"Mode={mode} | Matches={len(recalled_dicts)}\n"
         f"{incident_header}\n"
         f"Draft={draft_for_report}\n"
-        f"Critic={verdict.model_dump_json()}",
+        f"Critic={critic_for_report}",
     )
     report: FinalResolutionReport = report_res.output
     await record_event(

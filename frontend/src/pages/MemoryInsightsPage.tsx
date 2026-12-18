@@ -9,11 +9,13 @@ export function MemoryInsightsPage() {
   const [bankId, setBankId] = useState('incidentmind-org')
   const [recallData, setRecallData] = useState<MemoryQueryResponse | null>(null)
   const [reflectData, setReflectData] = useState<MemoryQueryResponse | null>(null)
+  const [requestError, setRequestError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
 
   const runRecallAndReflect = async (e: React.FormEvent) => {
     e.preventDefault()
     setLoading(true)
+    setRequestError(null)
     try {
       const [rec, ref] = await Promise.all([
         api.recallMemory(query, bankId),
@@ -24,6 +26,8 @@ export function MemoryInsightsPage() {
       ])
       setRecallData(rec)
       setReflectData(ref)
+    } catch (err) {
+      setRequestError((err as Error).message)
     } finally {
       setLoading(false)
     }
@@ -72,12 +76,19 @@ export function MemoryInsightsPage() {
         </form>
       </Card>
 
+      {requestError && (
+        <Card className="p-5 border-rose-500/40 bg-rose-500/10">
+          <div className="text-sm font-semibold text-rose-300">Memory Query Request Failed</div>
+          <p className="text-xs text-rose-200/90 mt-1 font-mono">{requestError}</p>
+        </Card>
+      )}
+
       {recallData && !recallData.available && (
         <Card className="p-5 border-amber-500/40 bg-amber-500/5">
-          <div className="text-sm font-semibold text-amber-300">Hindsight Server Unavailable</div>
+          <div className="text-sm font-semibold text-amber-300">Hindsight Recall Error</div>
           <p className="text-xs text-amber-200/80 mt-1 font-mono">{recallData.error}</p>
           <p className="text-xs text-slate-300 mt-2">
-            Start the local Hindsight API server (port 8888) with a valid Groq key, then retry. No synthetic memories are ever fabricated.
+            Start the local Hindsight API server (port 8888) and verify configuration. No synthetic memories are ever fabricated.
           </p>
         </Card>
       )}
@@ -144,14 +155,27 @@ export function MemoryInsightsPage() {
               Run a query to synthesize cross-incident patterns and verified fixes via Hindsight `reflect()`.
             </div>
           ) : !reflectData.available ? (
-            <div className="text-xs text-amber-300 font-mono">{reflectData.error}</div>
+            <div className="p-4 rounded-lg bg-rose-500/10 border border-rose-500/30 space-y-1.5">
+              <div className="text-xs font-semibold text-rose-300">
+                Hindsight Reflect API Error
+              </div>
+              <div className="text-xs text-rose-200/90 font-mono whitespace-pre-wrap">
+                {reflectData.error || 'Hindsight reflect request failed.'}
+              </div>
+            </div>
+          ) : !reflectData.reflection?.trim() ? (
+            <div className="p-4 rounded-lg bg-surface-950/80 border border-slate-800 text-xs text-slate-300">
+              {recallData && recallData.results.length > 0
+                ? 'Hindsight Recall retrieved matching incidents, but Reflect returned an empty synthesis response.'
+                : `No stored memories in bank "${reflectData.bank_id}" matched this query.`}
+            </div>
           ) : (
             <div className="p-4 rounded-lg bg-surface-950/80 border border-indigo-500/20 text-sm text-slate-200 whitespace-pre-wrap leading-relaxed">
               <div className="flex items-center gap-2 text-xs text-indigo-300 font-medium mb-2">
                 <Brain className="h-4 w-4" />
                 Pattern &amp; Lesson Reflection
               </div>
-              {reflectData.reflection || 'No reflection output returned.'}
+              {reflectData.reflection}
             </div>
           )}
         </Card>
