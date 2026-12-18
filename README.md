@@ -196,6 +196,7 @@ See [docs/TESTING.md](docs/TESTING.md) for detailed test coverage and validation
 - [Five-Agent Workflow & Rate-Limit Safeguards](docs/AGENT_WORKFLOW.md)
 - [Hindsight Memory Integration](docs/HINDSIGHT_MEMORY.md)
 - [Setup Guide](docs/SETUP_GUIDE.md)
+- [Vercel Frontend Deployment Guide](docs/DEPLOYMENT_VERCEL.md)
 - [Testing & Verification Guide](docs/TESTING.md)
 - [Band AI Desktop Setup](docs/band-desktop-setup.md)
 - [Demo Script](docs/demo-script.md) | [Judge Q&A](docs/judge-qa.md) | [Team Deliverables](docs/team-deliverables.md)

@@ -12,7 +12,37 @@ import type {
   Severity,
 } from '../types'
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api/v1'
+const LOCAL_DEV_API_BASE = 'http://localhost:8000/api/v1'
+
+export function resolveApiBaseUrl(): string {
+  const configured = (import.meta.env.VITE_API_BASE_URL || '').trim()
+  if (configured) {
+    const cleaned = configured.replace(/\/+$/, '')
+    if (/^https?:\/\//i.test(cleaned)) {
+      try {
+        const parsed = new URL(cleaned)
+        if (!parsed.pathname || parsed.pathname === '/') {
+          return `${cleaned}/api/v1`
+        }
+      } catch {
+        return cleaned
+      }
+    }
+    return cleaned
+  }
+
+  const isLocalHost =
+    typeof window !== 'undefined' &&
+    ['localhost', '127.0.0.1'].includes(window.location.hostname)
+
+  if (import.meta.env.DEV || isLocalHost) {
+    return LOCAL_DEV_API_BASE
+  }
+
+  return ''
+}
+
+const API_BASE = resolveApiBaseUrl()
 
 export class ApiError extends Error {
   status: number
@@ -26,7 +56,14 @@ export class ApiError extends Error {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
+  if (!API_BASE) {
+    throw new ApiError(
+      'VITE_API_BASE_URL is not configured. Set VITE_API_BASE_URL in your Vercel environment variables to your hosted FastAPI backend URL (e.g. https://your-api.example.com/api/v1).',
+      0,
+    )
+  }
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`
+  const res = await fetch(`${API_BASE}${normalizedPath}`, {
     ...init,
     headers: {
       ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
