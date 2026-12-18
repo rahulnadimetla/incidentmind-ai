@@ -34,3 +34,5 @@ frontend/.env
 tmp/
 temp/
 *.tsbuildinfo
+
+sample_incidents/Home - Shortcut.lnk
