@@ -2,7 +2,11 @@ from fastapi import APIRouter, Query
 
 from app.core.config import get_settings
 from app.schemas.schemas import MemoryQueryResponse
-from app.services.hindsight_service import HindsightService, HindsightUnavailableError
+from app.services.hindsight_service import (
+    HindsightQuotaExhaustedError,
+    HindsightService,
+    HindsightUnavailableError,
+)
 
 
 router = APIRouter(prefix="/memory", tags=["memory"])
@@ -24,12 +28,32 @@ async def recall_memory(
             available=True,
             results=items,
         )
+    except HindsightQuotaExhaustedError as exc:
+        return MemoryQueryResponse(
+            bank_id=target_bank,
+            query=query,
+            available=False,
+            error=str(exc),
+            error_type="quota_exhausted",
+            retry_after_seconds=exc.retry_after_seconds,
+            results=[],
+        )
     except HindsightUnavailableError as exc:
         return MemoryQueryResponse(
             bank_id=target_bank,
             query=query,
             available=False,
             error=str(exc),
+            error_type="unavailable",
+            results=[],
+        )
+    except Exception as exc:
+        return MemoryQueryResponse(
+            bank_id=target_bank,
+            query=query,
+            available=False,
+            error=f"Internal recall error: {exc}",
+            error_type="internal_error",
             results=[],
         )
 
@@ -50,11 +74,31 @@ async def reflect_memory(
             available=True,
             reflection=reflection,
         )
+    except HindsightQuotaExhaustedError as exc:
+        return MemoryQueryResponse(
+            bank_id=target_bank,
+            query=query,
+            available=False,
+            error=str(exc),
+            error_type="quota_exhausted",
+            retry_after_seconds=exc.retry_after_seconds,
+            reflection=None,
+        )
     except HindsightUnavailableError as exc:
         return MemoryQueryResponse(
             bank_id=target_bank,
             query=query,
             available=False,
             error=str(exc),
+            error_type="unavailable",
+            reflection=None,
+        )
+    except Exception as exc:
+        return MemoryQueryResponse(
+            bank_id=target_bank,
+            query=query,
+            available=False,
+            error=f"Internal reflect error: {exc}",
+            error_type="internal_error",
             reflection=None,
         )

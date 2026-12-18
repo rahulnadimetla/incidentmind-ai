@@ -155,14 +155,32 @@ export function MemoryInsightsPage() {
               Run a query to synthesize cross-incident patterns and verified fixes via Hindsight `reflect()`.
             </div>
           ) : !reflectData.available ? (
-            <div className="p-4 rounded-lg bg-rose-500/10 border border-rose-500/30 space-y-1.5">
-              <div className="text-xs font-semibold text-rose-300">
-                Hindsight Reflect API Error
+            reflectData.error_type === 'quota_exhausted' ||
+            /429|quota|tpd|tpm|rate.?limit/i.test(reflectData.error || '') ? (
+              <div className="p-4 rounded-lg bg-amber-500/10 border border-amber-500/40 space-y-1.5">
+                <div className="text-xs font-semibold text-amber-200">
+                  Groq Quota / TPM Limit Reached (HTTP 429)
+                  {reflectData.retry_after_seconds ? ` — Retry after ~${reflectData.retry_after_seconds}s` : ''}
+                </div>
+                <p className="text-xs text-amber-100/90">
+                  Hindsight Recall retrieved matching records independently, but Reflect could not run synthesis until provider token capacity resets. No synthetic response was generated.
+                </p>
+                <div className="text-[11px] text-amber-200/80 font-mono whitespace-pre-wrap">
+                  {reflectData.error}
+                </div>
               </div>
-              <div className="text-xs text-rose-200/90 font-mono whitespace-pre-wrap">
-                {reflectData.error || 'Hindsight reflect request failed.'}
+            ) : (
+              <div className="p-4 rounded-lg bg-rose-500/10 border border-rose-500/30 space-y-1.5">
+                <div className="text-xs font-semibold text-rose-300">
+                  {reflectData.error_type === 'internal_error'
+                    ? 'Internal Application Error'
+                    : 'Hindsight Reflect Service Error'}
+                </div>
+                <div className="text-xs text-rose-200/90 font-mono whitespace-pre-wrap">
+                  {reflectData.error || 'Hindsight reflect request failed.'}
+                </div>
               </div>
-            </div>
+            )
           ) : !reflectData.reflection?.trim() ? (
             <div className="p-4 rounded-lg bg-surface-950/80 border border-slate-800 text-xs text-slate-300">
               {recallData && recallData.results.length > 0

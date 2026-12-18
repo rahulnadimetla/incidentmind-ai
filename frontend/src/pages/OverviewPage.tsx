@@ -28,11 +28,18 @@ export function OverviewPage() {
   const [error, setError] = useState<string | null>(null)
   const navigate = useNavigate()
 
-  useEffect(() => {
+  const loadOverview = () => {
     api
       .getOverview()
       .then(setData)
       .catch((err: Error) => setError(err.message))
+  }
+
+  useEffect(() => {
+    loadOverview()
+    const onFocus = () => loadOverview()
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
   }, [])
 
   if (error) {
@@ -147,24 +154,44 @@ export function OverviewPage() {
               Run a Memory Impact Comparison to view real Mode A vs. Mode B confidence differences.
             </div>
           ) : (
-            <div className="h-64">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={data.confidence_comparison}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                  <XAxis dataKey="incident" stroke="#94a3b8" fontSize={12} />
-                  <YAxis stroke="#94a3b8" fontSize={12} domain={[0, 100]} />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: '#0d111a',
-                      borderColor: '#334155',
-                      borderRadius: '8px',
-                    }}
-                  />
-                  <Legend />
-                  <Bar dataKey="without_memory" name="Mode A: No Memory" fill="#64748b" radius={[4, 4, 0, 0]} />
-                  <Bar dataKey="with_memory" name="Mode B: Hindsight" fill="#6366f1" radius={[4, 4, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
+            <div>
+              <div className="h-64">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={data.confidence_comparison}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                    <XAxis dataKey="incident" stroke="#94a3b8" fontSize={12} />
+                    <YAxis stroke="#94a3b8" fontSize={12} domain={[0, 100]} />
+                    <Tooltip
+                      formatter={(value: number | string | Array<number | string> | null | undefined) =>
+                        value === null || value === undefined ? 'N/A' : `${value}%`
+                      }
+                      contentStyle={{
+                        backgroundColor: '#0d111a',
+                        borderColor: '#334155',
+                        borderRadius: '8px',
+                      }}
+                    />
+                    <Legend />
+                    <Bar dataKey="without_memory" name="Mode A: No Memory" fill="#64748b" radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="with_memory" name="Mode B: Hindsight" fill="#6366f1" radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+              {data.confidence_comparison.some(
+                (c) => c.without_memory === null || c.with_memory === null,
+              ) && (
+                <div className="mt-2 flex flex-wrap gap-2 text-[11px] text-slate-400 font-mono">
+                  {data.confidence_comparison.map((c) => (
+                    <span
+                      key={c.incident}
+                      className="px-2 py-0.5 rounded bg-surface-950 border border-slate-800"
+                    >
+                      {c.incident}: Mode A {c.without_memory === null ? 'N/A' : `${c.without_memory}%`} · Mode B{' '}
+                      {c.with_memory === null ? 'N/A' : `${c.with_memory}%`}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </Card>

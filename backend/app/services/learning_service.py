@@ -6,7 +6,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.models.models import Incident, Investigation, ResolutionFeedback
 from app.schemas.schemas import FeedbackCreate
+from app.services import incident_service
 from app.services.hindsight_service import HindsightService, HindsightUnavailableError
+
+
+class FeedbackValidationError(ValueError):
+    pass
+
+
+_PLACEHOLDER_INPUTS = {"tbd", "n/a", "na", "none", "unknown", "pending", "todo", "same"}
 
 
 async def submit_resolution_feedback(
@@ -19,6 +27,25 @@ async def submit_resolution_feedback(
     investigation = inv_res.scalar_one_or_none()
     if investigation is None:
         raise ValueError("Investigation not found")
+
+    if investigation.status != "completed":
+        raise FeedbackValidationError(
+            "Only completed investigations can be verified or retained in Hindsight."
+        )
+
+    actual_root_cause = (payload.actual_root_cause or "").strip()
+    actual_resolution_steps = (payload.actual_resolution_steps or "").strip()
+    engineer_name = (payload.engineer_name or "").strip()
+    if (
+        len(actual_root_cause) < 5
+        or len(actual_resolution_steps) < 5
+        or len(engineer_name) < 2
+        or actual_root_cause.lower() in _PLACEHOLDER_INPUTS
+        or actual_resolution_steps.lower() in _PLACEHOLDER_INPUTS
+    ):
+        raise FeedbackValidationError(
+            "Engineer name, verified root cause, and resolution steps must contain non-empty details."
+        )
 
     inc_res = await db.execute(select(Incident).where(Incident.id == investigation.incident_id))
     incident = inc_res.scalar_one_or_none()
@@ -45,10 +72,10 @@ async def submit_resolution_feedback(
                 category=incident.category,
                 severity=incident.severity,
                 error_signature=incident.error_signature,
-                actual_root_cause=payload.actual_root_cause,
-                actual_resolution_steps=payload.actual_resolution_steps,
-                outcome_notes=payload.outcome_notes,
-                engineer_name=payload.engineer_name,
+                actual_root_cause=actual_root_cause,
+                actual_resolution_steps=actual_resolution_steps,
+                outcome_notes=(payload.outcome_notes or "").strip(),
+                engineer_name=engineer_name,
             )
             retained = bool(res.get("retained"))
             bank_id = res.get("bank_id", settings.hindsight_bank_id)
@@ -56,22 +83,14 @@ async def submit_resolution_feedback(
         except HindsightUnavailableError as exc:
             retain_error = str(exc)
 
-        incident.status = "resolved"
-        if incident.resolved_at is None:
-            incident.resolved_at = datetime.now(timezone.utc)
-    else:
-        # Rejected recommendation keeps incident open for further investigation.
-        incident.status = "investigating"
-        incident.resolved_at = None
-
     feedback = ResolutionFeedback(
         incident_id=incident.id,
         investigation_id=investigation.id,
-        engineer_name=payload.engineer_name,
+        engineer_name=engineer_name,
         decision=payload.decision,
-        actual_root_cause=payload.actual_root_cause,
-        actual_resolution_steps=payload.actual_resolution_steps,
-        outcome_notes=payload.outcome_notes,
+        actual_root_cause=actual_root_cause,
+        actual_resolution_steps=actual_resolution_steps,
+        outcome_notes=(payload.outcome_notes or "").strip(),
         retained_in_hindsight=retained,
         hindsight_bank_id=bank_id,
         hindsight_retain_error=retain_error,
@@ -80,4 +99,5 @@ async def submit_resolution_feedback(
     db.add(feedback)
     await db.commit()
     await db.refresh(feedback)
+    await incident_service.sync_authoritative_incident_status(db, incident)
     return feedback

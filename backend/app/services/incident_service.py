@@ -5,7 +5,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models.models import Incident, Investigation
+from app.models.models import Incident, Investigation, ResolutionFeedback
 from app.schemas.schemas import IncidentCreate
 
 
@@ -94,6 +94,51 @@ async def update_incident_status(db: AsyncSession, incident: Incident, status: s
         incident.resolved_at = datetime.now(timezone.utc)
     elif status not in ("resolved", "closed"):
         incident.resolved_at = None
+    await db.commit()
+    await db.refresh(incident)
+    return incident
+
+
+async def sync_authoritative_incident_status(db: AsyncSession, incident: Incident) -> Incident:
+    """Compute and persist the single authoritative status from investigations & engineer feedback."""
+    if incident.status == "closed":
+        return incident
+
+    fb_rows = (
+        await db.execute(
+            select(ResolutionFeedback.decision, ResolutionFeedback.created_at)
+            .where(ResolutionFeedback.incident_id == incident.id)
+            .order_by(ResolutionFeedback.created_at.desc())
+        )
+    ).all()
+    inv_statuses = list(
+        (
+            await db.execute(
+                select(Investigation.status).where(Investigation.incident_id == incident.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    if any(dec in ("approved", "modified") for dec, _ in fb_rows):
+        target = "resolved"
+        if incident.resolved_at is None:
+            incident.resolved_at = datetime.now(timezone.utc)
+    elif "running" in inv_statuses:
+        target = "investigating"
+        incident.resolved_at = None
+    elif "completed" in inv_statuses:
+        target = "awaiting_approval"
+        incident.resolved_at = None
+    elif any(dec == "rejected" for dec, _ in fb_rows):
+        target = "investigating"
+        incident.resolved_at = None
+    else:
+        target = "open"
+        incident.resolved_at = None
+
+    incident.status = target
     await db.commit()
     await db.refresh(incident)
     return incident

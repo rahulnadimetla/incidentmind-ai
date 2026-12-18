@@ -31,7 +31,7 @@ flowchart LR
 3. **Recall (`recall_incidents`)**:
    - Queries `client.recall(bank_id="incidentmind-org", query=...)` and slices up to `limit=4` ranked results for prompt injection (all recalled items remain inspectable in the UI).
 4. **Reflect (`reflect_on_incidents`)**:
-   - Calls `client.reflect(bank_id="incidentmind-org", query=..., budget="mid", max_tokens=800, fact_types=["world", "experience", "observation"])` to synthesize recurring root causes and verified fixes without halving `reflect_max_iterations`.
+   - Calls `client.reflect(bank_id="incidentmind-org", query=query[:220], budget="mid", max_tokens=450, fact_types=["world", "experience"], exclude_mental_models=True)` so Reflect retrieves raw verified facts directly without burning extra LLM turns on observation/mental-model layers or halving `reflect_max_iterations`.
    - Fails fast when Groq daily quota (`TPD`) is exhausted; if `reflect` is skipped due to quota/unavailability during an investigation, `workflow.py` records the skip reason and preserves recalled facts directly.
 
 ## Persistence Across Restarts

@@ -12,6 +12,7 @@ import {
 import { api } from '../api/client'
 import type { FeedbackDecision, Incident, IncidentDetail, Investigation } from '../types'
 import { Card, SeverityBadge, StatusBadge } from '../components/ui/Badges'
+import { formatCriticVerdict } from '../utils/criticFormat'
 
 export function InvestigationWorkspacePage() {
   const [searchParams, setSearchParams] = useSearchParams()
@@ -25,7 +26,7 @@ export function InvestigationWorkspacePage() {
   const [error, setError] = useState<string | null>(null)
 
   const [engineerName, setEngineerName] = useState('Aarav (On-Call SRE)')
-  const [decision, setDecision] = useState<FeedbackDecision>('approved')
+  const [decision, setDecision] = useState<FeedbackDecision | ''>('')
   const [actualRootCause, setActualRootCause] = useState('')
   const [actualResolution, setActualResolution] = useState('')
   const [outcomeNotes, setOutcomeNotes] = useState('')
@@ -49,14 +50,13 @@ export function InvestigationWorkspacePage() {
       if (d.investigations.length > 0) {
         const latest = d.investigations[0]
         setActiveInv(latest)
-        setActualRootCause(latest.root_cause_summary || '')
-        const stepsText = (latest.recommended_steps_json || [])
-          .map((s) => `${s.step_number}. ${s.action}`)
-          .join('\n')
-        setActualResolution(stepsText)
       } else {
         setActiveInv(null)
       }
+      setDecision('')
+      setActualRootCause('')
+      setActualResolution('')
+      setOutcomeNotes('')
     } catch (err) {
       setError((err as Error).message)
     }
@@ -84,16 +84,24 @@ export function InvestigationWorkspacePage() {
   const handleFeedback = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!activeInv) return
+    if (!decision) {
+      setError('Please select a verification decision (approved, modified, or rejected) before submitting.')
+      return
+    }
+    if (actualRootCause.trim().length < 5 || actualResolution.trim().length < 5) {
+      setError('Please enter actual verified root cause and executed resolution details (at least 5 characters each).')
+      return
+    }
     setSubmittingFeedback(true)
     setFeedbackMsg(null)
     setError(null)
     try {
       const fb = await api.submitFeedback(activeInv.id, {
-        engineer_name: engineerName,
+        engineer_name: engineerName.trim(),
         decision,
-        actual_root_cause: actualRootCause,
-        actual_resolution_steps: actualResolution,
-        outcome_notes: outcomeNotes,
+        actual_root_cause: actualRootCause.trim(),
+        actual_resolution_steps: actualResolution.trim(),
+        outcome_notes: outcomeNotes.trim(),
       })
       if (fb.retained_in_hindsight) {
         setFeedbackMsg(
@@ -155,6 +163,11 @@ export function InvestigationWorkspacePage() {
             {/429|quota|tpd|rate.?limit|cooldown|unavailable/i.test(error) && (
               <div className="font-semibold text-amber-100 mb-0.5">
                 LLM Provider Unavailable / Quota Exhausted — Investigation Stopped Without Fabricating Results
+              </div>
+            )}
+            {/json_validate_failed|structured json|max completion tokens/i.test(error) && (
+              <div className="font-semibold text-rose-100 mb-0.5">
+                LLM Structured Output Failed — Incomplete or Invalid JSON (No Results Fabricated)
               </div>
             )}
             <span>{error}</span>
@@ -332,22 +345,64 @@ export function InvestigationWorkspacePage() {
                       </div>
                     </div>
 
-                    {activeInv.critic_verdict_json?.verification_notes && (
-                      <div className="p-3 rounded-lg bg-surface-950 border border-indigo-500/30 text-xs space-y-1">
-                        <div className="flex items-center gap-1.5 font-semibold text-indigo-300">
-                          <ShieldCheck className="h-4 w-4" />
-                          Critic &amp; Verification Verdict
-                        </div>
-                        <p className="text-slate-300">{activeInv.critic_verdict_json.verification_notes}</p>
-                        {(activeInv.critic_verdict_json.challenges_raised || []).length > 0 && (
-                          <ul className="list-disc list-inside text-amber-300/90 mt-1">
-                            {activeInv.critic_verdict_json.challenges_raised?.map((c, idx) => (
-                              <li key={idx}>{c}</li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
-                    )}
+                    {activeInv.critic_verdict_json &&
+                      (activeInv.critic_verdict_json.verification_notes ||
+                        (activeInv.critic_verdict_json.unsupported_claims_flagged || []).length > 0 ||
+                        (activeInv.critic_verdict_json.challenges_raised || []).length > 0 ||
+                        activeInv.critic_verdict_json.approved_for_reporting !== undefined) &&
+                      (() => {
+                        const criticView = formatCriticVerdict(
+                          activeInv.critic_verdict_json,
+                          activeInv.evidence_json || [],
+                          activeInv.uncertainty_notes || '',
+                        )
+                        return (
+                          <div className="p-3.5 rounded-lg bg-surface-950 border border-indigo-500/30 text-xs space-y-2.5">
+                            <div className="flex items-center justify-between gap-2 font-semibold text-indigo-300">
+                              <span className="flex items-center gap-1.5">
+                                <ShieldCheck className="h-4 w-4" />
+                                Critic &amp; Verification Verdict
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded font-mono text-[10px] ${
+                                  activeInv.critic_verdict_json.approved_for_reporting
+                                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                                    : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                                }`}
+                              >
+                                {activeInv.critic_verdict_json.approved_for_reporting
+                                  ? 'Verified'
+                                  : 'Probable / Unconfirmed'}
+                              </span>
+                            </div>
+                            <p className="text-slate-300 leading-relaxed">{criticView.summary}</p>
+                            {criticView.unsupportedHypotheses.length > 0 && (
+                              <div className="space-y-1 pt-0.5">
+                                <div className="text-[11px] font-medium uppercase tracking-wider text-rose-300/80">
+                                  Unsupported Hypotheses
+                                </div>
+                                <ul className="list-disc pl-4 space-y-1 text-rose-200/90">
+                                  {criticView.unsupportedHypotheses.map((c, idx) => (
+                                    <li key={idx}>{c}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+                            {criticView.challenges.length > 0 && (
+                              <div className="space-y-1 pt-0.5">
+                                <div className="text-[11px] font-medium uppercase tracking-wider text-amber-300/80">
+                                  Verification Challenges
+                                </div>
+                                <ul className="list-disc pl-4 space-y-1 text-amber-200/90">
+                                  {criticView.challenges.map((c, idx) => (
+                                    <li key={idx}>{c}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })()}
 
                     <div>
                       <div className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
@@ -440,6 +495,7 @@ export function InvestigationWorkspacePage() {
                           rows={2}
                           value={actualRootCause}
                           onChange={(e) => setActualRootCause(e.target.value)}
+                          placeholder="Enter the engineer-verified root cause observed during remediation..."
                           className="w-full px-3 py-2 rounded-lg bg-surface-950 border border-slate-700 text-xs text-white"
                         />
                       </div>
@@ -453,6 +509,7 @@ export function InvestigationWorkspacePage() {
                           rows={3}
                           value={actualResolution}
                           onChange={(e) => setActualResolution(e.target.value)}
+                          placeholder="Enter the actual resolution steps executed and verified in production..."
                           className="w-full px-3 py-2 rounded-lg bg-surface-950 border border-slate-700 text-xs text-white"
                         />
                       </div>
@@ -469,11 +526,19 @@ export function InvestigationWorkspacePage() {
 
                       <button
                         type="submit"
-                        disabled={submittingFeedback}
+                        disabled={
+                          submittingFeedback ||
+                          !decision ||
+                          actualRootCause.trim().length < 5 ||
+                          actualResolution.trim().length < 5 ||
+                          engineerName.trim().length < 2
+                        }
                         className="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white"
                       >
                         {submittingFeedback
                           ? 'Saving Verification...'
+                          : !decision
+                          ? 'Select Verification Decision Above'
                           : decision === 'rejected'
                           ? 'Record Rejection (Do Not Store in Hindsight)'
                           : 'Confirm Verification & Retain in Hindsight'}

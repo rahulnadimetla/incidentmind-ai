@@ -52,11 +52,11 @@ def build_commander_agent() -> Agent[None, CommanderTriage]:
     return Agent(
         _get_groq_model(fast=True),
         output_type=PromptedOutput(CommanderTriage),
-        model_settings=_agent_settings(380),
+        model_settings=_agent_settings(700),
         retries=2,
         system_prompt=(
-            "Agent 1 (Incident Commander): triage logs, extract key error signals, "
-            "build a concise Hindsight query, and write a brief @memory-retriever handoff."
+            "Agent 1 (Incident Commander): output complete valid JSON. Triage logs concisely (<=120 chars/field), "
+            "extract up to 4 key_log_signals, build a short Hindsight query, and brief @memory-retriever handoff."
         ),
     )
 
@@ -65,12 +65,14 @@ def build_analyst_agent() -> Agent[None, RootCauseDraft]:
     return Agent(
         _get_groq_model(fast=True),
         output_type=PromptedOutput(RootCauseDraft),
-        model_settings=_agent_settings(900),
+        model_settings=_agent_settings(1400),
         retries=2,
         system_prompt=(
-            "Agent 3 (Root Cause Analyst): correlate logs and recalled Hindsight memories. "
+            "Agent 3 (Root Cause Analyst): correlate logs and recalled Hindsight memories into complete valid JSON. "
             "Distinguish observed_fact (logs), historical_verified (Hindsight only), and hypothesis. "
-            "Never fabricate history; output concise JSON."
+            "Keep evidence <=4 unique concise items (<=150 chars each), alternative_hypotheses <=2, recommended_steps <=3. "
+            "If evidence is incomplete, state root cause as probable (not confirmed) and preserve uncertainty. "
+            "Never fabricate history."
         ),
     )
 
@@ -79,11 +81,13 @@ def build_critic_agent() -> Agent[None, CriticVerification]:
     return Agent(
         _get_groq_model(fast=True),
         output_type=PromptedOutput(CriticVerification),
-        model_settings=_agent_settings(450),
+        model_settings=_agent_settings(850),
         retries=2,
         system_prompt=(
-            "Agent 4 (Critic & Verifier): verify draft claims against logs and Hindsight records. "
-            "Flag unsupported leaps; set approved_for_reporting=False only for major gaps, else True."
+            "Agent 4 (Critic & Verifier): output complete valid JSON. Compare every root-cause claim against its "
+            "fact_status (observed_fact, historical_verified, hypothesis). Never describe a hypothesis as verified or claim "
+            "all claims are supported when hypotheses/uncertainty exist. Keep challenges_raised and "
+            "unsupported_claims_flagged <=3 concise items each, and verification_notes/handoff_message <=140 chars."
         ),
     )
 
@@ -92,10 +96,12 @@ def build_reporter_agent() -> Agent[None, FinalResolutionReport]:
     return Agent(
         _get_groq_model(fast=True),
         output_type=PromptedOutput(FinalResolutionReport),
-        model_settings=_agent_settings(900),
+        model_settings=_agent_settings(1400),
         retries=2,
         system_prompt=(
-            "Agent 5 (Resolution Reporter): write a concise Markdown report (<=180 words) from the verified draft "
-            "and critic verdict. Populate human_approval_required_notice; keep recommended_steps=[] unless modified."
+            "Agent 5 (Resolution Reporter): output complete valid JSON strictly matching evidence classifications and "
+            "critic verdict. Keep verified_facts <=3, hypotheses <=3, historical_lessons_applied <=2, recommended_steps=[], "
+            "executive_summary <=140 chars, and report_markdown concise (<=110 words). Never present hypotheses as verified "
+            "facts; if incomplete, state probable (not confirmed) and preserve uncertainty/alternatives."
         ),
     )

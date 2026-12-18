@@ -165,6 +165,8 @@ class MemoryQueryResponse(BaseModel):
     query: str
     available: bool
     error: str | None = None
+    error_type: Literal["quota_exhausted", "unavailable", "internal_error"] | None = None
+    retry_after_seconds: int | None = None
     results: list[RecalledMemoryItem] = Field(default_factory=list)
     reflection: str | None = None
 

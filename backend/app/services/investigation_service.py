@@ -8,6 +8,7 @@ from sqlalchemy.orm import selectinload
 from app.agents.workflow import run_five_agent_workflow
 from app.models.models import AgentEvent, Incident, Investigation
 from app.schemas.schemas import ComparisonOut, InvestigationOut
+from app.services import incident_service
 
 
 async def run_and_persist_investigation(
@@ -66,15 +67,15 @@ async def run_and_persist_investigation(
                 )
             )
 
-        incident.status = "awaiting_approval"
         await db.commit()
+        await incident_service.sync_authoritative_incident_status(db, incident)
     except Exception as exc:
         investigation.status = "failed"
         investigation.error_message = str(exc)
         investigation.duration_ms = int((time.perf_counter() - started) * 1000)
         investigation.completed_at = datetime.now(timezone.utc)
-        incident.status = "open"
         await db.commit()
+        await incident_service.sync_authoritative_incident_status(db, incident)
         raise
 
     return await get_investigation_by_id(db, investigation.id)  # type: ignore[return-value]
@@ -107,15 +108,19 @@ async def run_memory_comparison(
     incident: Incident,
     use_band: bool = False,
 ) -> ComparisonOut:
+    incident_id = incident.id
+    incident_code = incident.incident_code
     mode_a = await run_and_persist_investigation(
         db, incident=incident, mode="without_memory", use_band=False
     )
+    mode_a_out = InvestigationOut.model_validate(mode_a)
     mode_b = await run_and_persist_investigation(
         db, incident=incident, mode="with_memory", use_band=use_band
     )
+    mode_b_out = InvestigationOut.model_validate(mode_b)
 
-    delta = round(mode_b.confidence_score - mode_a.confidence_score, 4)
-    matches = len(mode_b.recalled_memories_json or [])
+    delta = round(mode_b_out.confidence_score - mode_a_out.confidence_score, 4)
+    matches = len(mode_b_out.recalled_memories_json or [])
 
     differences: list[str] = []
     if matches > 0:
@@ -138,8 +143,8 @@ async def run_memory_comparison(
     else:
         differences.append("Confidence score remained equal between Mode A and Mode B.")
 
-    steps_a = {s.get("action", "") for s in (mode_a.recommended_steps_json or [])}
-    steps_b = {s.get("action", "") for s in (mode_b.recommended_steps_json or [])}
+    steps_a = {s.get("action", "") for s in (mode_a_out.recommended_steps_json or [])}
+    steps_b = {s.get("action", "") for s in (mode_b_out.recommended_steps_json or [])}
     unique_b = [s for s in steps_b if s and s not in steps_a]
     if unique_b:
         differences.append(
@@ -147,10 +152,10 @@ async def run_memory_comparison(
         )
 
     return ComparisonOut(
-        incident_id=incident.id,
-        incident_code=incident.incident_code,
-        without_memory=InvestigationOut.model_validate(mode_a),
-        with_memory=InvestigationOut.model_validate(mode_b),
+        incident_id=incident_id,
+        incident_code=incident_code,
+        without_memory=mode_a_out,
+        with_memory=mode_b_out,
         confidence_delta=delta,
         historical_matches_count=matches,
         differences_summary=differences,

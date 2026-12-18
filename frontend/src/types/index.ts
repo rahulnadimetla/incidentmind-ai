@@ -129,6 +129,8 @@ export interface MemoryQueryResponse {
   query: string
   available: boolean
   error: string | null
+  error_type?: 'quota_exhausted' | 'unavailable' | 'internal_error' | null
+  retry_after_seconds?: number | null
   results: RecalledMemoryItem[]
   reflection: string | null
 }
@@ -144,8 +146,8 @@ export interface OverviewAnalytics {
   category_breakdown: Array<{ name: string; count: number }>
   confidence_comparison: Array<{
     incident: string
-    without_memory: number
-    with_memory: number
+    without_memory: number | null
+    with_memory: number | null
   }>
   recent_incidents: Incident[]
 }

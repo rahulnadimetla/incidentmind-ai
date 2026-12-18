@@ -74,6 +74,9 @@ export function IncidentsPage() {
 
   useEffect(() => {
     void loadIncidents()
+    const onFocus = () => void loadIncidents()
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
   }, [severityFilter, statusFilter])
 
   const handleSubmit = async (e: React.FormEvent) => {

@@ -50,7 +50,7 @@ def _build_groq_llm() -> GroqModel:
         model_name,
         provider=GroqProvider(api_key=settings.groq_api_key),
         settings=GroqModelSettings(
-            max_tokens=750,
+            max_tokens=1000,
             groq_reasoning_effort="low",
             groq_service_tier="on_demand",
         ),

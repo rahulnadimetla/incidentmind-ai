@@ -1,6 +1,8 @@
 import asyncio
 from datetime import datetime, timezone
 import hashlib
+import math
+import re
 import time
 from typing import Any
 
@@ -12,17 +14,77 @@ from app.schemas.schemas import RecalledMemoryItem
 
 _RECALL_CACHE_TTL_SECONDS = 30.0
 _RECALL_CACHE: dict[tuple[str, str, int], tuple[float, list[RecalledMemoryItem]]] = {}
+_REFLECT_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
+_REFLECT_COOLDOWN_UNTIL: tuple[float, int | None, bool, str] | None = None
 _RETAINED_FINGERPRINTS: set[str] = set()
 
 
 def clear_hindsight_caches() -> None:
-    """Clear process-local Hindsight deduplication and recall caches (used in tests)."""
+    """Clear process-local Hindsight deduplication, cache, and cooldown state (used in tests)."""
+    global _REFLECT_COOLDOWN_UNTIL
     _RECALL_CACHE.clear()
+    _REFLECT_CACHE.clear()
     _RETAINED_FINGERPRINTS.clear()
+    _REFLECT_COOLDOWN_UNTIL = None
 
 
 class HindsightUnavailableError(RuntimeError):
     pass
+
+
+class HindsightQuotaExhaustedError(HindsightUnavailableError):
+    """Raised when Hindsight Reflect fails due to provider HTTP 429 / quota limits."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after_seconds: int | None = None,
+        is_daily_limit: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
+        self.is_daily_limit = is_daily_limit
+
+
+def _extract_retry_after_seconds(exc: Exception) -> int | None:
+    for candidate in (exc, getattr(exc, "__cause__", None)):
+        if candidate is None:
+            continue
+        headers = getattr(candidate, "headers", None)
+        if headers is None and getattr(candidate, "response", None) is not None:
+            headers = getattr(candidate.response, "headers", None)
+        if headers and hasattr(headers, "get"):
+            ra = headers.get("retry-after") or headers.get("Retry-After")
+            if ra:
+                try:
+                    return max(1, int(math.ceil(float(str(ra).strip()))))
+                except ValueError:
+                    pass
+
+    m = re.search(
+        r"try again in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*([0-9]+(?:\.[0-9]+)?)s",
+        str(exc),
+        flags=re.IGNORECASE,
+    )
+    if m:
+        hours = int(m.group(1) or 0)
+        mins = int(m.group(2) or 0)
+        secs = float(m.group(3) or 0.0)
+        return max(1, int(math.ceil(hours * 3600 + mins * 60 + secs)))
+    return None
+
+
+def _is_quota_or_rate_limit_error(msg: str) -> bool:
+    low = msg.lower()
+    return (
+        "429" in low
+        or "rate_limit_exceeded" in low
+        or "rate limit reached" in low
+        or "quota exhausted" in low
+        or "tokens per day" in low
+        or "(tpd)" in low
+    )
 
 
 class HindsightService:
@@ -90,6 +152,12 @@ class HindsightService:
         engineer_name: str,
         bank_id: str | None = None,
     ) -> dict[str, Any]:
+        if (
+            not (engineer_name or "").strip()
+            or len((actual_root_cause or "").strip()) < 5
+            or len((actual_resolution_steps or "").strip()) < 5
+        ):
+            raise ValueError("Verified engineer name, root cause, and resolution steps are required for Hindsight retain.")
         target_bank = bank_id or self.settings.hindsight_bank_id
         norm_cause = " ".join((actual_root_cause or "").lower().split())
         norm_steps = " ".join((actual_resolution_steps or "").lower().split())
@@ -144,8 +212,10 @@ class HindsightService:
         try:
             result = await asyncio.to_thread(_sync_retain)
             _RETAINED_FINGERPRINTS.add(fingerprint)
-            for key in [k for k in _RECALL_CACHE if k[0] == target_bank]:
+            for key in [k for k in _RECALL_CACHE if k[0] == target_bank or k[0].startswith(f"{target_bank}|")]:
                 _RECALL_CACHE.pop(key, None)
+            for key in [k for k in _REFLECT_CACHE if k[0] == target_bank or k[0].startswith(f"{target_bank}|")]:
+                _REFLECT_CACHE.pop(key, None)
             return {"retained": True, "deduplicated": False, "bank_id": target_bank, "raw": str(result)}
         except Exception as exc:
             raise HindsightUnavailableError(f"Hindsight retain failed: {exc}") from exc
@@ -156,10 +226,14 @@ class HindsightService:
         query: str,
         bank_id: str | None = None,
         limit: int = 3,
+        exclude_incident_id: str | None = None,
+        exclude_incident_code: str | None = None,
     ) -> list[RecalledMemoryItem]:
         target_bank = bank_id or self.settings.hindsight_bank_id
         norm_query = " ".join((query or "").split())[:260]
-        cache_key = (target_bank, norm_query.lower(), limit)
+        excl_id = (exclude_incident_id or "").strip()
+        excl_code = (exclude_incident_code or "").strip()
+        cache_key = (f"{target_bank}|{excl_id}|{excl_code.lower()}", norm_query.lower(), limit)
         cached = _RECALL_CACHE.get(cache_key)
         if cached is not None:
             ts, cached_items = cached
@@ -213,6 +287,15 @@ class HindsightService:
                     score=getattr(item, "score", None),
                     metadata=getattr(item, "metadata", None) or {},
                 )
+            meta = candidate.metadata or {}
+            if excl_id and str(meta.get("incident_id") or "").strip() == excl_id:
+                continue
+            if excl_code:
+                code_pat = re.compile(rf"\b{re.escape(excl_code)}\b", re.IGNORECASE)
+                if str(meta.get("incident_code") or "").strip().lower() == excl_code.lower():
+                    continue
+                if code_pat.search(candidate.text or "") or code_pat.search(candidate.context or ""):
+                    continue
             dedup_key = " ".join(candidate.text.lower().split())[:180]
             if dedup_key and dedup_key in seen_texts:
                 continue
@@ -225,46 +308,130 @@ class HindsightService:
         _RECALL_CACHE[cache_key] = (time.monotonic(), [item.model_copy(deep=True) for item in items])
         return items
 
+    async def _try_configured_fallback_reflect(
+        self,
+        *,
+        query: str,
+        bank_id: str,
+    ) -> str | None:
+        from pydantic_ai import Agent
+        from pydantic_ai.models.groq import GroqModelSettings
+
+        from app.agents.groq_agents import build_authorized_fallback_model
+
+        fallback_model = build_authorized_fallback_model(self.settings.groq_fast_model or self.settings.groq_model)
+        if fallback_model is None:
+            return None
+
+        recalled = await self.recall_incidents(query=query, bank_id=bank_id, limit=3)
+        if not recalled:
+            return ""
+
+        memories_text = "\n".join(f"- [{m.memory_type}] {m.text[:240]}" for m in recalled)
+        agent = Agent(
+            fallback_model,
+            model_settings=GroqModelSettings(max_tokens=350, groq_service_tier="on_demand"),
+            retries=1,
+            system_prompt=(
+                "Synthesize only the provided Hindsight memories into a concise recurring root-cause "
+                "and verified-fix summary (<=120 words). Never invent facts beyond the memories."
+            ),
+        )
+        res = await agent.run(f"Query: {query}\nMemories:\n{memories_text}")
+        return str(res.output).strip()
+
     async def reflect_on_incidents(
         self,
         *,
         query: str,
         bank_id: str | None = None,
     ) -> str:
+        global _REFLECT_COOLDOWN_UNTIL
+
         target_bank = bank_id or self.settings.hindsight_bank_id
+        norm_query = " ".join((query or "").split())[:220]
+        cache_key = (target_bank, norm_query.lower())
+
+        cached = _REFLECT_CACHE.get(cache_key)
+        if cached is not None:
+            ts, cached_text = cached
+            if (time.monotonic() - ts) < _RECALL_CACHE_TTL_SECONDS:
+                return cached_text
+
+        if _REFLECT_COOLDOWN_UNTIL is not None:
+            until_ts, _, is_daily, reason = _REFLECT_COOLDOWN_UNTIL
+            remaining = int(math.ceil(until_ts - time.monotonic()))
+            if remaining > 0:
+                try:
+                    fb_text = await self._try_configured_fallback_reflect(query=norm_query, bank_id=target_bank)
+                    if fb_text is not None:
+                        if fb_text:
+                            _REFLECT_CACHE[cache_key] = (time.monotonic(), fb_text)
+                        return fb_text
+                except Exception:
+                    pass
+                raise HindsightQuotaExhaustedError(
+                    f"{reason} (cooldown active; retry after ~{remaining}s).",
+                    retry_after_seconds=remaining,
+                    is_daily_limit=is_daily,
+                )
+            _REFLECT_COOLDOWN_UNTIL = None
 
         def _sync_reflect():
-            import re
-
+            global _REFLECT_COOLDOWN_UNTIL
             last_exc: Exception | None = None
-            for attempt in range(2):
+            for attempt in range(3):
                 client = self._create_client()
                 try:
                     return client.reflect(
                         bank_id=target_bank,
-                        query=query[:300],
+                        query=norm_query,
                         budget="mid",
-                        max_tokens=600,
-                        fact_types=["world", "experience", "observation"],
+                        max_tokens=450,
+                        fact_types=["world", "experience"],
+                        exclude_mental_models=True,
                     )
                 except Exception as exc:
                     last_exc = exc
                     msg = str(exc)
-                    low = msg.lower()
-                    if "tokens per day" in low or "(tpd)" in low:
+                    if not _is_quota_or_rate_limit_error(msg):
                         raise
-                    if ("429" in msg or "rate_limit_exceeded" in msg) and attempt == 0:
-                        m = re.search(r"try again in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*([0-9]+(?:\.[0-9]+)?)s", msg, flags=re.IGNORECASE)
-                        if m:
-                            total_s = int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + float(m.group(3) or 0.0)
-                            if total_s > 60:
-                                raise
-                            wait_s = min(45.0, total_s + 1.5)
-                        else:
-                            wait_s = 10.0
+
+                    retry_after = _extract_retry_after_seconds(exc)
+                    low = msg.lower()
+                    is_daily = "tokens per day" in low or "(tpd)" in low or (retry_after is not None and retry_after > 60)
+                    if is_daily:
+                        duration = min(float(retry_after or 300), 3600.0)
+                        _REFLECT_COOLDOWN_UNTIL = (
+                            time.monotonic() + max(1.0, duration),
+                            retry_after,
+                            True,
+                            "Groq daily token limit (TPD) exhausted during Hindsight reflect",
+                        )
+                        raise HindsightQuotaExhaustedError(
+                            f"Hindsight reflect quota exhausted (HTTP 429 / TPD): {msg}",
+                            retry_after_seconds=retry_after,
+                            is_daily_limit=True,
+                        ) from exc
+
+                    if attempt < 2:
+                        exp_backoff = 8.0 * (2**attempt)
+                        wait_s = min(45.0, max(float(retry_after) + 1.0 if retry_after else 0.0, exp_backoff))
                         time.sleep(wait_s)
                         continue
-                    raise
+
+                    duration = min(float(retry_after or 30), 120.0)
+                    _REFLECT_COOLDOWN_UNTIL = (
+                        time.monotonic() + max(1.0, duration),
+                        retry_after,
+                        False,
+                        "Groq TPM rate limit reached during Hindsight reflect",
+                    )
+                    raise HindsightQuotaExhaustedError(
+                        f"Hindsight reflect rate limited (HTTP 429) after 3 attempts: {msg}",
+                        retry_after_seconds=retry_after,
+                        is_daily_limit=False,
+                    ) from exc
                 finally:
                     client.close()
             if last_exc:
@@ -272,18 +439,43 @@ class HindsightService:
 
         try:
             response = await asyncio.to_thread(_sync_reflect)
+        except HindsightQuotaExhaustedError as exc:
+            try:
+                fb_text = await self._try_configured_fallback_reflect(query=norm_query, bank_id=target_bank)
+                if fb_text is not None:
+                    if fb_text:
+                        _REFLECT_CACHE[cache_key] = (time.monotonic(), fb_text)
+                    return fb_text
+            except Exception:
+                pass
+            raise exc
         except Exception as exc:
+            if _is_quota_or_rate_limit_error(str(exc)):
+                ra = _extract_retry_after_seconds(exc)
+                raise HindsightQuotaExhaustedError(
+                    f"Hindsight reflect rate limited: {exc}",
+                    retry_after_seconds=ra,
+                    is_daily_limit="tokens per day" in str(exc).lower() or "(tpd)" in str(exc).lower(),
+                ) from exc
             raise HindsightUnavailableError(f"Hindsight reflect failed: {exc}") from exc
 
+        text_out = ""
         if isinstance(response, str):
-            return response
-        for attr in ("text", "answer", "response", "content"):
-            if hasattr(response, attr):
-                val = getattr(response, attr)
-                if val is not None:
-                    return str(val)
-        if isinstance(response, dict):
-            for key in ("text", "answer", "response", "content"):
-                if key in response and response[key] is not None:
-                    return str(response[key])
-        return str(response)
+            text_out = response
+        else:
+            extracted = None
+            for attr in ("text", "answer", "response", "content"):
+                if hasattr(response, attr):
+                    val = getattr(response, attr)
+                    if val is not None:
+                        extracted = str(val)
+                        break
+            if extracted is None and isinstance(response, dict):
+                for key in ("text", "answer", "response", "content"):
+                    if key in response and response[key] is not None:
+                        extracted = str(response[key])
+                        break
+            text_out = extracted if extracted is not None else str(response)
+
+        _REFLECT_CACHE[cache_key] = (time.monotonic(), text_out)
+        return text_out

@@ -202,10 +202,10 @@ async def test_all_agents_default_to_20b_with_token_caps_and_authorized_fallback
     settings = get_settings()
     if settings.groq_api_key and not settings.groq_api_key.startswith("gsk_your_"):
         expected_caps = {
-            build_commander_agent: 380,
-            build_analyst_agent: 900,
-            build_critic_agent: 450,
-            build_reporter_agent: 900,
+            build_commander_agent: 700,
+            build_analyst_agent: 1400,
+            build_critic_agent: 850,
+            build_reporter_agent: 1400,
         }
         for builder, cap in expected_caps.items():
             ag = builder()
@@ -286,7 +286,7 @@ def test_band_worker_model_budget_and_concise_recall_tool(monkeypatch):
     if settings.groq_api_key and not settings.groq_api_key.startswith("gsk_your_"):
         llm = band_workers._build_groq_llm()
         assert llm.model_name == "openai/gpt-oss-20b"
-        assert llm.settings["max_tokens"] == 750
+        assert llm.settings["max_tokens"] == 1000
 
     seen_limits: list[int] = []
 

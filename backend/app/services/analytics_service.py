@@ -50,8 +50,8 @@ async def get_overview_analytics(db: AsyncSession) -> OverviewAnalyticsOut:
     confidence_comparison = [
         {
             "incident": v["incident_code"],
-            "without_memory": v["without_memory"] or 0,
-            "with_memory": v["with_memory"] or 0,
+            "without_memory": v["without_memory"],
+            "with_memory": v["with_memory"],
         }
         for v in by_incident.values()
         if v["without_memory"] is not None or v["with_memory"] is not None

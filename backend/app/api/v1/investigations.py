@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agents.workflow import GroqQuotaExhaustedError
+from app.agents.workflow import GroqQuotaExhaustedError, StructuredOutputValidationError
 from app.core.database import get_db
 from app.schemas.schemas import (
     ComparisonOut,
@@ -11,6 +11,7 @@ from app.schemas.schemas import (
     InvestigationOut,
 )
 from app.services import incident_service, investigation_service, learning_service
+from app.services.learning_service import FeedbackValidationError
 
 
 router = APIRouter(prefix="/investigations", tags=["investigations"])
@@ -48,6 +49,8 @@ async def investigate_incident(
     except GroqQuotaExhaustedError as exc:
         headers = {"Retry-After": str(exc.retry_after_seconds)} if exc.retry_after_seconds else None
         raise HTTPException(status_code=429, detail=str(exc), headers=headers) from exc
+    except StructuredOutputValidationError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -68,6 +71,8 @@ async def compare_modes(
     except GroqQuotaExhaustedError as exc:
         headers = {"Retry-After": str(exc.retry_after_seconds)} if exc.retry_after_seconds else None
         raise HTTPException(status_code=429, detail=str(exc), headers=headers) from exc
+    except StructuredOutputValidationError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -85,5 +90,7 @@ async def submit_feedback(
             db, investigation_id=investigation_id, payload=payload
         )
         return FeedbackOut.model_validate(fb)
+    except FeedbackValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
